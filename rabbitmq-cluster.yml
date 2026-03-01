@@ -1,0 +1,130 @@
+---
+- name: Install and Configure RabbitMQ Cluster
+  hosts: rabbitmq
+  become: yes
+  vars:
+    cluster_master: dev-rmq-01
+    rabbitmq_cookie: "SUPERSECRETERLANGCOOKIE123"
+
+  tasks:
+
+    # =========================
+    # GENERATE /etc/hosts FROM INVENTORY
+    # =========================
+
+    - name: Ensure cluster host entries exist in /etc/hosts
+      blockinfile:
+        path: /etc/hosts
+        marker: "# {mark} ANSIBLE RABBITMQ CLUSTER"
+        block: |
+          {% for host in groups['rabbitmq'] %}
+          {{ hostvars[host].ansible_host }} {{ host }}
+          {% endfor %}
+
+    # =========================
+    # INSTALLATION
+    # =========================
+
+    - name: Update apt cache
+      apt:
+        update_cache: yes
+
+    - name: Install RabbitMQ
+      apt:
+        name: rabbitmq-server
+        state: present
+
+    - name: Ensure RabbitMQ service is enabled and started
+      systemd:
+        name: rabbitmq-server
+        enabled: yes
+        state: started
+
+    # =========================
+    # ERLANG COOKIE SYNC
+    # =========================
+
+    - name: Stop RabbitMQ before changing cookie
+      systemd:
+        name: rabbitmq-server
+        state: stopped
+
+    - name: Set Erlang cookie
+      copy:
+        dest: /var/lib/rabbitmq/.erlang.cookie
+        content: "{{ rabbitmq_cookie }}"
+        owner: rabbitmq
+        group: rabbitmq
+        mode: '0400'
+
+    - name: Start RabbitMQ after cookie update
+      systemd:
+        name: rabbitmq-server
+        state: started
+
+    # =========================
+    # ENABLE MANAGEMENT UI
+    # =========================
+
+    - name: Enable RabbitMQ management plugin
+      command: rabbitmq-plugins enable rabbitmq_management
+      register: plugin_enable
+      changed_when: "'enabled' in plugin_enable.stdout"
+
+    # =========================
+    # CLUSTER JOIN
+    # =========================
+
+    - name: Stop RabbitMQ app before joining cluster
+      command: rabbitmqctl stop_app
+      when: inventory_hostname != cluster_master
+
+    - name: Reset RabbitMQ node
+      command: rabbitmqctl reset
+      when: inventory_hostname != cluster_master
+
+    - name: Join cluster to master
+      command: rabbitmqctl join_cluster rabbit@{{ cluster_master }}
+      when: inventory_hostname != cluster_master
+
+    - name: Start RabbitMQ app after join
+      command: rabbitmqctl start_app
+      when: inventory_hostname != cluster_master
+
+    # =========================
+    # VERIFY CLUSTER (MASTER ONLY)
+    # =========================
+
+    - name: Show cluster status (master only)
+      command: rabbitmqctl cluster_status
+      when: inventory_hostname == cluster_master
+      register: cluster_status
+
+    # =========================
+    # ENSURE ADMIN USER EXISTS (MASTER ONLY)
+    # =========================
+
+    - name: Create admin user (ignore if exists)
+      command: >
+        rabbitmqctl add_user {{ rabbitmq_admin_user }} {{ rabbitmq_admin_password }}
+      register: add_user_result
+      failed_when: false
+      changed_when: "'Adding user' in add_user_result.stdout"
+      when: inventory_hostname == cluster_master
+
+    - name: Set admin user tags
+      command: >
+        rabbitmqctl set_user_tags {{ rabbitmq_admin_user }} administrator
+      failed_when: false
+      when: inventory_hostname == cluster_master
+
+    - name: Set admin permissions
+      command: >
+        rabbitmqctl set_permissions -p / {{ rabbitmq_admin_user }} ".*" ".*" ".*"
+      failed_when: false
+      when: inventory_hostname == cluster_master
+
+    - name: Print cluster status
+      debug:
+        var: cluster_status.stdout
+      when: inventory_hostname == cluster_master
